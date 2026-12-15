@@ -179,10 +179,9 @@ internal sealed class TrayAppContext : ApplicationContext
         menu.Items.Add(new ToolStripSeparator());
 
         var styleMenu = new ToolStripMenuItem("Estilo del icono");
-        AddStyleOption(styleMenu, TrayIconStyle.RivaTuner, "RivaTuner OSD (números + icono)");
-        AddStyleOption(styleMenu, TrayIconStyle.Overlay, "Silueta + % encima");
-        AddStyleOption(styleMenu, TrayIconStyle.DualBars, "Barras duales");
-        AddStyleOption(styleMenu, TrayIconStyle.DualRing, "Anillo doble");
+        AddStyleOption(styleMenu, TrayIconStyle.RivaTuner, "Números grandes (RivaTuner)");
+        AddStyleOption(styleMenu, TrayIconStyle.SolidBadge, "Pastilla de color + número");
+        AddStyleOption(styleMenu, TrayIconStyle.DeviceIcon, "Solo icono de dispositivo");
         menu.Items.Add(styleMenu);
 
         _soundItem = new ToolStripMenuItem("Sonido de alerta (≤ 15 %)") { CheckOnClick = true, Checked = _soundEnabled };

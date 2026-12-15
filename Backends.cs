@@ -320,8 +320,11 @@ public static partial class BatteryBackends
 
             var batBuf = new byte[4];
             uint batSize = 4;
-            bool hasBat = CM_Get_DevNode_PropertyW(devInst, in DEVPKEY_BT_BATTERY, out _, batBuf, ref batSize, 0) == 0;
-            int? level = hasBat && batBuf[0] <= 100 ? batBuf[0] : null;
+            if (CM_Get_DevNode_PropertyW(devInst, in DEVPKEY_BT_BATTERY, out _, batBuf, ref batSize, 0) != 0)
+                continue;
+
+            int level = batBuf[0];
+            if (level > 100) continue;
 
             var connBuf = new byte[4];
             uint connSize = 4;
@@ -338,16 +341,6 @@ public static partial class BatteryBackends
             if (string.IsNullOrEmpty(name)) name = rawName.Trim();
 
             var kind = BatteryDevice.ClassifyKind(name);
-
-            // Include if it reports battery OR if it's a connected Bluetooth audio/gamepad device
-            if (!level.HasValue)
-            {
-                bool isMainDevNode = devId.Contains("DEV_", StringComparison.OrdinalIgnoreCase);
-                bool isAudioOrGamepad = kind is DeviceKind.Speaker or DeviceKind.Headset or DeviceKind.Earbuds or DeviceKind.Gamepad;
-                if (!isConnected || !isMainDevNode || !isAudioOrGamepad)
-                    continue;
-            }
-
             var macMatch = BtMacRegex().Match(devId);
             string mac = macMatch.Success ? macMatch.Groups[1].Value.ToLowerInvariant() : devId.ToLowerInvariant();
             bool isBle = devId.StartsWith("BTHLE\\", StringComparison.OrdinalIgnoreCase);
@@ -360,12 +353,8 @@ public static partial class BatteryBackends
                 Level: isConnected ? level : null,
                 Connection: isBle ? "Bluetooth LE" : "Bluetooth");
 
-            if (!results.TryGetValue(mac, out var existing)
-                || (dev.IsActive && !existing.IsActive)
-                || (dev.Status == DeviceStatus.Connected && existing.Status == DeviceStatus.Off))
-            {
+            if (!results.TryGetValue(mac, out var existing) || (dev.IsActive && !existing.IsActive))
                 results[mac] = dev;
-            }
         }
 
         return results;
