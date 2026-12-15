@@ -100,6 +100,28 @@ internal static class Program
         }
         catch { }
     }
+
+    internal static bool ShowOfflineDevices()
+    {
+        try
+        {
+            using var k = Registry.CurrentUser.OpenSubKey(AppKey);
+            if (k?.GetValue("ShowOffline") is int v)
+                return v != 0;
+        }
+        catch { }
+        return false;
+    }
+
+    internal static void SetShowOfflineDevices(bool enabled)
+    {
+        try
+        {
+            using var k = Registry.CurrentUser.CreateSubKey(AppKey);
+            k.SetValue("ShowOffline", enabled ? 1 : 0, RegistryValueKind.DWord);
+        }
+        catch { }
+    }
 }
 
 internal sealed class TrayAppContext : ApplicationContext
@@ -114,12 +136,14 @@ internal sealed class TrayAppContext : ApplicationContext
     private readonly System.Windows.Forms.Timer _deviceDebounce;
     private readonly ToolStripMenuItem _autostartItem;
     private readonly ToolStripMenuItem _soundItem;
+    private readonly ToolStripMenuItem _offlineItem;
     private readonly Dictionary<TrayIconStyle, ToolStripMenuItem> _styleItems = [];
     private readonly Dictionary<string, bool> _lowWarned = [];
 
     private List<BatteryDevice> _devices = [];
     private TrayIconStyle _iconStyle;
     private bool _soundEnabled;
+    private bool _showOffline;
     private IntPtr _currentHIcon = IntPtr.Zero;
     private bool _polling;
     private bool _showOnFirstPoll;
@@ -129,6 +153,7 @@ internal sealed class TrayAppContext : ApplicationContext
         _showOnFirstPoll = showOnStart;
         _iconStyle = Program.LoadIconStyle();
         _soundEnabled = Program.IsSoundEnabled();
+        _showOffline = Program.ShowOfflineDevices();
 
         _flyout = new FlyoutForm();
         _ = _flyout.Handle; // Ensure HWND exists to receive WM_DEVICECHANGE
@@ -167,6 +192,15 @@ internal sealed class TrayAppContext : ApplicationContext
             Program.SetSoundEnabled(_soundEnabled);
         };
         menu.Items.Add(_soundItem);
+
+        _offlineItem = new ToolStripMenuItem("Mostrar dispositivos apagados") { CheckOnClick = true, Checked = _showOffline };
+        _offlineItem.Click += (_, _) =>
+        {
+            _showOffline = _offlineItem.Checked;
+            Program.SetShowOfflineDevices(_showOffline);
+            ApplyVisibleDevices();
+        };
+        menu.Items.Add(_offlineItem);
 
         bool autoOn = Program.IsAutostartEnabled();
         _autostartItem = new ToolStripMenuItem("Iniciar con Windows") { CheckOnClick = true, Checked = autoOn };
@@ -239,9 +273,7 @@ internal sealed class TrayAppContext : ApplicationContext
         {
             var devices = await BatteryBackends.PollAllAsync();
             _devices = devices;
-            _flyout.UpdateDevices(devices);
-            UpdateTrayIcon();
-            _tray.Text = TrayIconRenderer.BuildTooltip(devices);
+            ApplyVisibleDevices();
 
             foreach (var dev in devices)
             {
@@ -279,9 +311,21 @@ internal sealed class TrayAppContext : ApplicationContext
         }
     }
 
-    private void UpdateTrayIcon()
+    private void ApplyVisibleDevices()
     {
-        var (icon, handle) = TrayIconRenderer.Render(_devices, _iconStyle);
+        var visible = _showOffline
+            ? _devices
+            : _devices.Where(d => d.Status != DeviceStatus.Off).ToList();
+
+        _flyout.UpdateDevices(visible);
+        UpdateTrayIcon(visible);
+        _tray.Text = TrayIconRenderer.BuildTooltip(visible);
+    }
+
+    private void UpdateTrayIcon(IReadOnlyList<BatteryDevice>? list = null)
+    {
+        var src = list ?? (_showOffline ? _devices : _devices.Where(d => d.Status != DeviceStatus.Off).ToList());
+        var (icon, handle) = TrayIconRenderer.Render(src, _iconStyle);
         var oldIcon = _tray.Icon;
         var oldHandle = _currentHIcon;
 
