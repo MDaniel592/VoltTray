@@ -9,10 +9,14 @@ namespace VoltTray;
 public sealed class FlyoutForm : Form
 {
     public event Action? HardwareChanged;
+    public event Action<Point>? PositionSaved;
 
     private List<BatteryDevice> _devices = [];
     private bool _lightTheme;
-    private DateTime _shownAtUtc = DateTime.MinValue;
+    private bool _hasCustomPosition;
+    private Point _savedPosition;
+    private bool _hoverClose;
+    private RectangleF _closeRect;
 
     private const int PanelWidth = 316;
     private const int PadX = 18;
@@ -20,17 +24,23 @@ public sealed class FlyoutForm : Form
     private const int CompactRowHeight = 62;
     private const int DetailedRowHeight = 76;
 
-    public FlyoutForm()
+    public FlyoutForm(Point? savedPosition = null, bool alwaysOnTop = true)
     {
         FormBorderStyle = FormBorderStyle.None;
         StartPosition = FormStartPosition.Manual;
         ShowInTaskbar = false;
-        TopMost = true;
+        TopMost = alwaysOnTop;
         DoubleBuffered = true;
         AutoScaleMode = AutoScaleMode.None;
         KeyPreview = true;
         Width = PanelWidth;
         Height = 76;
+
+        if (savedPosition is Point sp)
+        {
+            _hasCustomPosition = true;
+            _savedPosition = sp;
+        }
 
         SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint | ControlStyles.OptimizedDoubleBuffer, true);
 
@@ -39,11 +49,53 @@ public sealed class FlyoutForm : Form
             if (e.KeyCode == Keys.Escape)
                 Hide();
         };
-        Deactivate += (_, _) =>
+        MouseDown += OnDragMouseDown;
+        MouseMove += OnHoverMouseMove;
+        MouseLeave += (_, _) =>
         {
-            if ((DateTime.UtcNow - _shownAtUtc).TotalMilliseconds > 250)
-                Hide();
+            if (_hoverClose)
+            {
+                _hoverClose = false;
+                Cursor = Cursors.Default;
+                Invalidate();
+            }
         };
+    }
+
+    private void OnHoverMouseMove(object? sender, MouseEventArgs e)
+    {
+        bool over = _closeRect.Contains(e.X, e.Y);
+        if (over != _hoverClose)
+        {
+            _hoverClose = over;
+            Cursor = over ? Cursors.Hand : Cursors.Default;
+            Invalidate();
+        }
+    }
+
+    private void OnDragMouseDown(object? sender, MouseEventArgs e)
+    {
+        if (e.Button != MouseButtons.Left) return;
+        if (_closeRect.Contains(e.X, e.Y))
+        {
+            _hoverClose = false;
+            Cursor = Cursors.Default;
+            Hide();
+            return;
+        }
+
+        ReleaseCapture();
+        SendMessage(Handle, 0x00A1 /* WM_NCLBUTTONDOWN */, 0x0002 /* HTCAPTION */, 0);
+
+        _hasCustomPosition = true;
+        _savedPosition = Location;
+        PositionSaved?.Invoke(Location);
+    }
+
+    public void ResetPosition()
+    {
+        _hasCustomPosition = false;
+        PositionAboveTray();
     }
 
     protected override CreateParams CreateParams
@@ -113,8 +165,7 @@ public sealed class FlyoutForm : Form
         _lightTheme = IsWindowsLightTheme();
         ApplyDwmStyling();
         RecalculateLayout();
-        PositionAboveTray();
-        _shownAtUtc = DateTime.UtcNow;
+        ApplyWindowPosition();
         Show();
         SetForegroundWindow(Handle);
         Activate();
@@ -126,6 +177,7 @@ public sealed class FlyoutForm : Form
         DeviceStatus.Charging => "Cargando",
         DeviceStatus.Full => "Carga completa",
         DeviceStatus.Connected when !dev.Level.HasValue => "Sin sensor de batería",
+        DeviceStatus.Connected => dev.EstimateText,
         _ => null,
     };
 
@@ -139,7 +191,29 @@ public sealed class FlyoutForm : Form
             : PadY * 2 + _devices.Sum(GetRowHeight);
 
         Size = new Size(PanelWidth, totalH);
-        if (Visible) PositionAboveTray();
+        _closeRect = new RectangleF(PanelWidth - 22f, 5f, 17f, 17f);
+        if (Visible && !_hasCustomPosition)
+            PositionAboveTray();
+    }
+
+    private void ApplyWindowPosition()
+    {
+        if (_hasCustomPosition)
+        {
+            Location = ClampToVisibleScreen(_savedPosition);
+        }
+        else
+        {
+            PositionAboveTray();
+        }
+    }
+
+    private Point ClampToVisibleScreen(Point pt)
+    {
+        var wa = Screen.FromPoint(pt).WorkingArea;
+        int x = Math.Clamp(pt.X, wa.Left, Math.Max(wa.Left, wa.Right - Width));
+        int y = Math.Clamp(pt.Y, wa.Top, Math.Max(wa.Top, wa.Bottom - Height));
+        return new Point(x, y);
     }
 
     private void PositionAboveTray()
@@ -168,6 +242,19 @@ public sealed class FlyoutForm : Form
         g.Clear(bg);
         using (var bPen = new Pen(border, 1f))
             g.DrawRectangle(bPen, 0.5f, 0.5f, Width - 1f, Height - 1f);
+
+        // Subtle close 'x' in top-right corner
+        Color closeColor = _hoverClose
+            ? (_lightTheme ? Color.FromArgb(190, 24, 25, 29) : Color.FromArgb(215, 242, 244, 248))
+            : (_lightTheme ? Color.FromArgb(70, 24, 25, 29) : Color.FromArgb(72, 220, 224, 232));
+        using (var xPen = new Pen(closeColor, 1.3f) { StartCap = LineCap.Round, EndCap = LineCap.Round })
+        {
+            float cx = _closeRect.X + _closeRect.Width / 2f;
+            float cy = _closeRect.Y + _closeRect.Height / 2f;
+            const float half = 3.2f;
+            g.DrawLine(xPen, cx - half, cy - half, cx + half, cy + half);
+            g.DrawLine(xPen, cx + half, cy - half, cx - half, cy + half);
+        }
 
         if (_devices.Count == 0)
         {
@@ -353,4 +440,10 @@ public sealed class FlyoutForm : Form
 
     [DllImport("user32.dll")]
     private static extern bool SetForegroundWindow(IntPtr hWnd);
+
+    [DllImport("user32.dll")]
+    private static extern bool ReleaseCapture();
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr SendMessage(IntPtr hWnd, int msg, int wParam, int lParam);
 }

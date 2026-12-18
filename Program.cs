@@ -14,12 +14,13 @@ internal static class Program
     {
         if (args.Length >= 1 && args[0] == "--test")
         {
-            var list = Task.Run(BatteryBackends.PollAllAsync).GetAwaiter().GetResult();
+            var estimator = new BatteryEstimator();
+            var list = estimator.UpdateAndAnnotate(Task.Run(BatteryBackends.PollAllAsync).GetAwaiter().GetResult());
             foreach (var d in list)
-                Console.WriteLine($"{d.Kind,-8} | {d.Name,-30} | {d.LevelText,5} | {d.Subtitle}");
+                Console.WriteLine($"{d.Kind,-8} | {d.Name,-30} | {d.LevelText,5} | {d.EstimateText ?? d.Subtitle}");
             if (args.Length == 2)
             {
-                File.WriteAllLines(args[1], list.Select(d => $"{d.Kind}|{d.Name}|{d.LevelText}|{d.Subtitle}"));
+                File.WriteAllLines(args[1], list.Select(d => $"{d.Kind}|{d.Name}|{d.LevelText}|{d.EstimateText ?? d.Subtitle}"));
             }
             return 0;
         }
@@ -122,6 +123,62 @@ internal static class Program
         }
         catch { }
     }
+
+    internal static Point? LoadWindowPosition()
+    {
+        try
+        {
+            using var k = Registry.CurrentUser.OpenSubKey(AppKey);
+            if (k?.GetValue("WindowX") is int x && k.GetValue("WindowY") is int y)
+                return new Point(x, y);
+        }
+        catch { }
+        return null;
+    }
+
+    internal static void SaveWindowPosition(Point loc)
+    {
+        try
+        {
+            using var k = Registry.CurrentUser.CreateSubKey(AppKey);
+            k.SetValue("WindowX", loc.X, RegistryValueKind.DWord);
+            k.SetValue("WindowY", loc.Y, RegistryValueKind.DWord);
+        }
+        catch { }
+    }
+
+    internal static void ClearWindowPosition()
+    {
+        try
+        {
+            using var k = Registry.CurrentUser.OpenSubKey(AppKey, writable: true);
+            k?.DeleteValue("WindowX", false);
+            k?.DeleteValue("WindowY", false);
+        }
+        catch { }
+    }
+
+    internal static bool IsAlwaysOnTop()
+    {
+        try
+        {
+            using var k = Registry.CurrentUser.OpenSubKey(AppKey);
+            if (k?.GetValue("AlwaysOnTop") is int v)
+                return v != 0;
+        }
+        catch { }
+        return true;
+    }
+
+    internal static void SetAlwaysOnTop(bool enabled)
+    {
+        try
+        {
+            using var k = Registry.CurrentUser.CreateSubKey(AppKey);
+            k.SetValue("AlwaysOnTop", enabled ? 1 : 0, RegistryValueKind.DWord);
+        }
+        catch { }
+    }
 }
 
 internal sealed class TrayAppContext : ApplicationContext
@@ -137,8 +194,10 @@ internal sealed class TrayAppContext : ApplicationContext
     private readonly ToolStripMenuItem _autostartItem;
     private readonly ToolStripMenuItem _soundItem;
     private readonly ToolStripMenuItem _offlineItem;
+    private readonly ToolStripMenuItem _topMostItem;
     private readonly Dictionary<TrayIconStyle, ToolStripMenuItem> _styleItems = [];
     private readonly Dictionary<string, bool> _lowWarned = [];
+    private readonly BatteryEstimator _estimator = new();
 
     private List<BatteryDevice> _devices = [];
     private TrayIconStyle _iconStyle;
@@ -155,8 +214,9 @@ internal sealed class TrayAppContext : ApplicationContext
         _soundEnabled = Program.IsSoundEnabled();
         _showOffline = Program.ShowOfflineDevices();
 
-        _flyout = new FlyoutForm();
+        _flyout = new FlyoutForm(Program.LoadWindowPosition(), Program.IsAlwaysOnTop());
         _ = _flyout.Handle; // Ensure HWND exists to receive WM_DEVICECHANGE
+        _flyout.PositionSaved += Program.SaveWindowPosition;
 
         _deviceDebounce = new System.Windows.Forms.Timer { Interval = 1500 };
         _deviceDebounce.Tick += (_, _) =>
@@ -171,7 +231,7 @@ internal sealed class TrayAppContext : ApplicationContext
         };
 
         var menu = new ContextMenuStrip();
-        menu.Items.Add("Mostrar baterías", null, (_, _) => _flyout.ToggleVisible());
+        menu.Items.Add("Mostrar / ocultar", null, (_, _) => _flyout.ToggleVisible());
         menu.Items.Add("Actualizar ahora", null, (_, _) => _ = PollAsync());
         menu.Items.Add(new ToolStripSeparator());
 
@@ -180,6 +240,20 @@ internal sealed class TrayAppContext : ApplicationContext
         AddStyleOption(styleMenu, TrayIconStyle.SolidBadge, "Pastilla de color + número");
         AddStyleOption(styleMenu, TrayIconStyle.DeviceIcon, "Solo icono de dispositivo");
         menu.Items.Add(styleMenu);
+
+        _topMostItem = new ToolStripMenuItem("Siempre encima") { CheckOnClick = true, Checked = Program.IsAlwaysOnTop() };
+        _topMostItem.Click += (_, _) =>
+        {
+            bool on = _topMostItem.Checked;
+            Program.SetAlwaysOnTop(on);
+            _flyout.TopMost = on;
+        };
+        menu.Items.Add(_topMostItem);
+        menu.Items.Add("Restablecer posición", null, (_, _) =>
+        {
+            Program.ClearWindowPosition();
+            _flyout.ResetPosition();
+        });
 
         _soundItem = new ToolStripMenuItem("Sonido de alerta (≤ 15 %)") { CheckOnClick = true, Checked = _soundEnabled };
         _soundItem.Click += (_, _) =>
@@ -264,7 +338,8 @@ internal sealed class TrayAppContext : ApplicationContext
 
         try
         {
-            var devices = await BatteryBackends.PollAllAsync();
+            var rawDevices = await BatteryBackends.PollAllAsync();
+            var devices = _estimator.UpdateAndAnnotate(rawDevices);
             _devices = devices;
             ApplyVisibleDevices();
 

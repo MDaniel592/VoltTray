@@ -24,7 +24,8 @@ public sealed record BatteryDevice(
     DeviceKind Kind,
     DeviceStatus Status,
     int? Level,
-    string Connection)
+    string Connection,
+    TimeSpan? EstimatedRemaining = null)
 {
     public bool IsActive =>
         Status is DeviceStatus.Connected or DeviceStatus.Charging or DeviceStatus.Full
@@ -33,6 +34,29 @@ public sealed record BatteryDevice(
     public bool IsCharging => Status == DeviceStatus.Charging;
 
     public string LevelText => IsActive && Level.HasValue ? $"{Level.Value} %" : "–";
+
+    public string? EstimateText
+    {
+        get
+        {
+            if (EstimatedRemaining is not TimeSpan ts || ts.TotalMinutes < 1)
+                return null;
+            if (ts.TotalHours < 1.0)
+            {
+                int mins = Math.Max(1, (int)Math.Round(ts.TotalMinutes));
+                if (mins >= 15) mins = ((mins + 2) / 5) * 5;
+                return $"~{mins} min restantes";
+            }
+            if (ts.TotalHours < 10.0)
+            {
+                int h = (int)ts.TotalHours;
+                int m = ((ts.Minutes + 5) / 10) * 10;
+                if (m == 60) { h++; m = 0; }
+                return m == 0 ? $"~{h} h restantes" : $"~{h} h {m} min restantes";
+            }
+            return $"~{(int)Math.Round(ts.TotalHours)} h restantes";
+        }
+    }
 
     public string StatusLabel => Status switch
     {
