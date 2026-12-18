@@ -6,6 +6,7 @@ public enum DeviceKind
     Earbuds,
     Speaker,
     Gamepad,
+    Mouse,
     Other,
 }
 
@@ -51,6 +52,8 @@ public sealed record BatteryDevice(
         string l = (name ?? string.Empty).ToLowerInvariant();
         if (ContainsAny(l, "xbox", "controller", "gamepad", "mando", "dualsense", "dualshock", "pro controller", "joy-con"))
             return DeviceKind.Gamepad;
+        if (ContainsAny(l, "mouse", "ratón", "raton", "viper", "deathadder", "basilisk", "naga", "orochi", "cobra", "superlight", "mx master", "aerox"))
+            return DeviceKind.Mouse;
         if (ContainsAny(l, "airpods", "buds", "earbud", "earphone", "pods", "wf-1000", "freebuds", "linkbuds"))
             return DeviceKind.Earbuds;
         if (ContainsAny(l, "speaker", "altavoz", "soundlink", "flip", "charge ", "boombox", "echo", "homepod", "marshall", "sonos", "jbl ", "megaboom", "pill"))

@@ -8,29 +8,17 @@ namespace VoltTray;
 
 public sealed class FlyoutForm : Form
 {
-    public event Action? RefreshRequested;
-    public event Action<bool>? AutostartToggled;
-    public event Action? QuitRequested;
     public event Action? HardwareChanged;
 
     private List<BatteryDevice> _devices = [];
-    private bool _autostart;
-    private bool _refreshing;
-    private bool _lightTheme = true;
+    private bool _lightTheme;
     private DateTime _shownAtUtc = DateTime.MinValue;
 
-    private RectangleF _closeRect;
-    private RectangleF _toggleRect;
-    private RectangleF _refreshRect;
-    private RectangleF _quitRect;
-
-    private enum HoverTarget { None, Close, Toggle, Refresh, Quit }
-    private HoverTarget _hover = HoverTarget.None;
-
-    private const int PanelWidth = 360;
-    private const int Pad = 18;
-    private const int CardHeight = 76;
-    private const int CardGap = 10;
+    private const int PanelWidth = 316;
+    private const int PadX = 18;
+    private const int PadY = 8;
+    private const int CompactRowHeight = 62;
+    private const int DetailedRowHeight = 76;
 
     public FlyoutForm()
     {
@@ -40,14 +28,17 @@ public sealed class FlyoutForm : Form
         TopMost = true;
         DoubleBuffered = true;
         AutoScaleMode = AutoScaleMode.None;
+        KeyPreview = true;
         Width = PanelWidth;
-        Height = 260;
+        Height = 76;
 
         SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint | ControlStyles.OptimizedDoubleBuffer, true);
 
-        MouseMove += OnMouseMoveHandler;
-        MouseLeave += (_, _) => { _hover = HoverTarget.None; Cursor = Cursors.Default; Invalidate(); };
-        MouseClick += OnMouseClickHandler;
+        KeyDown += (_, e) =>
+        {
+            if (e.KeyCode == Keys.Escape)
+                Hide();
+        };
         Deactivate += (_, _) =>
         {
             if ((DateTime.UtcNow - _shownAtUtc).TotalMilliseconds > 250)
@@ -100,7 +91,7 @@ public sealed class FlyoutForm : Form
                 return v != 0;
         }
         catch { }
-        return true;
+        return false;
     }
 
     public void UpdateDevices(List<BatteryDevice> devices)
@@ -109,18 +100,6 @@ public sealed class FlyoutForm : Form
         _lightTheme = IsWindowsLightTheme();
         ApplyDwmStyling();
         RecalculateLayout();
-        Invalidate();
-    }
-
-    public void SetAutostartState(bool enabled)
-    {
-        _autostart = enabled;
-        Invalidate();
-    }
-
-    public void SetRefreshing(bool refreshing)
-    {
-        _refreshing = refreshing;
         Invalidate();
     }
 
@@ -141,28 +120,25 @@ public sealed class FlyoutForm : Form
         Activate();
     }
 
+    private static string? GetRowStatusText(BatteryDevice dev) => dev.Status switch
+    {
+        DeviceStatus.Off => "Apagado o en reposo",
+        DeviceStatus.Charging => "Cargando",
+        DeviceStatus.Full => "Carga completa",
+        DeviceStatus.Connected when !dev.Level.HasValue => "Sin sensor de batería",
+        _ => null,
+    };
+
+    private static int GetRowHeight(BatteryDevice dev) =>
+        GetRowStatusText(dev) is null ? CompactRowHeight : DetailedRowHeight;
+
     private void RecalculateLayout()
     {
-        int cardCount = Math.Max(1, _devices.Count);
-        int cardsBlock = _devices.Count == 0
+        int totalH = _devices.Count == 0
             ? 68
-            : cardCount * CardHeight + (cardCount - 1) * CardGap;
+            : PadY * 2 + _devices.Sum(GetRowHeight);
 
-        // Header (36) + cards + autostart row (34) + buttons (38) + paddings
-        int h = Pad + 32 + 12 + cardsBlock + 14 + 28 + 14 + 38 + Pad;
-        Size = new Size(PanelWidth, h);
-
-        _closeRect = new RectangleF(PanelWidth - Pad - 28, Pad + 1, 28, 28);
-
-        float autoY = Pad + 32 + 12 + cardsBlock + 14;
-        _toggleRect = new RectangleF(PanelWidth - Pad - 44, autoY + 3, 44, 22);
-
-        float btnY = autoY + 28 + 14;
-        float quitW = 96;
-        float refW = PanelWidth - 2 * Pad - quitW - 10;
-        _refreshRect = new RectangleF(Pad, btnY, refW, 38);
-        _quitRect = new RectangleF(Pad + refW + 10, btnY, quitW, 38);
-
+        Size = new Size(PanelWidth, totalH);
         if (Visible) PositionAboveTray();
     }
 
@@ -174,243 +150,154 @@ public sealed class FlyoutForm : Form
         Location = new Point(x, y);
     }
 
-    private void OnMouseMoveHandler(object? sender, MouseEventArgs e)
-    {
-        var pt = new PointF(e.X, e.Y);
-        var next = _closeRect.Contains(pt) ? HoverTarget.Close
-                 : _toggleRect.Contains(pt) ? HoverTarget.Toggle
-                 : _refreshRect.Contains(pt) ? HoverTarget.Refresh
-                 : _quitRect.Contains(pt) ? HoverTarget.Quit
-                 : HoverTarget.None;
-
-        if (next != _hover)
-        {
-            _hover = next;
-            Cursor = next == HoverTarget.None ? Cursors.Default : Cursors.Hand;
-            Invalidate();
-        }
-    }
-
-    private void OnMouseClickHandler(object? sender, MouseEventArgs e)
-    {
-        if (e.Button != MouseButtons.Left) return;
-        var pt = new PointF(e.X, e.Y);
-
-        if (_closeRect.Contains(pt))
-        {
-            Hide();
-        }
-        else if (_toggleRect.Contains(pt))
-        {
-            _autostart = !_autostart;
-            Invalidate();
-            AutostartToggled?.Invoke(_autostart);
-        }
-        else if (_refreshRect.Contains(pt) && !_refreshing)
-        {
-            RefreshRequested?.Invoke();
-        }
-        else if (_quitRect.Contains(pt))
-        {
-            QuitRequested?.Invoke();
-        }
-    }
-
     protected override void OnPaint(PaintEventArgs e)
     {
         var g = e.Graphics;
         g.SmoothingMode = SmoothingMode.AntiAlias;
         g.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;
 
-        Color bg = _lightTheme ? Color.FromArgb(249, 249, 249) : Color.FromArgb(32, 32, 32);
-        Color border = _lightTheme ? Color.FromArgb(220, 220, 220) : Color.FromArgb(56, 56, 56);
-        Color cardBg = _lightTheme ? Color.White : Color.FromArgb(43, 43, 43);
-        Color cardBorder = _lightTheme ? Color.FromArgb(229, 229, 229) : Color.FromArgb(62, 62, 62);
-        Color fg = _lightTheme ? Color.FromArgb(26, 26, 26) : Color.FromArgb(243, 243, 243);
-        Color sub = _lightTheme ? Color.FromArgb(95, 95, 95) : Color.FromArgb(176, 176, 176);
-        Color accent = _lightTheme ? Color.FromArgb(0, 103, 192) : Color.FromArgb(96, 205, 255);
-        Color accentBtn = _lightTheme ? Color.FromArgb(0, 103, 192) : Color.FromArgb(0, 120, 212);
-        Color accentBtnHover = _lightTheme ? Color.FromArgb(0, 90, 158) : Color.FromArgb(26, 134, 217);
-        Color track = _lightTheme ? Color.FromArgb(229, 229, 229) : Color.FromArgb(66, 66, 66);
+        Color bg = _lightTheme ? Color.FromArgb(250, 250, 252) : Color.FromArgb(24, 25, 29);
+        Color border = _lightTheme ? Color.FromArgb(220, 222, 228) : Color.FromArgb(48, 51, 59);
+        Color divider = _lightTheme ? Color.FromArgb(232, 234, 240) : Color.FromArgb(40, 43, 50);
+        Color fg = _lightTheme ? Color.FromArgb(24, 25, 29) : Color.FromArgb(242, 244, 248);
+        Color sub = _lightTheme ? Color.FromArgb(115, 118, 128) : Color.FromArgb(128, 133, 145);
+        Color iconActive = _lightTheme ? Color.FromArgb(52, 56, 66) : Color.FromArgb(218, 222, 230);
+        Color iconMuted = _lightTheme ? Color.FromArgb(150, 154, 164) : Color.FromArgb(148, 152, 162);
+        Color track = _lightTheme ? Color.FromArgb(224, 226, 232) : Color.FromArgb(58, 61, 69);
 
         g.Clear(bg);
         using (var bPen = new Pen(border, 1f))
             g.DrawRectangle(bPen, 0.5f, 0.5f, Width - 1f, Height - 1f);
 
-        // Header
-        using (var titleFont = new Font("Segoe UI Semibold", 13f, FontStyle.Regular, GraphicsUnit.Point))
-        using (var fgBr = new SolidBrush(fg))
-            g.DrawString("VoltTray", titleFont, fgBr, Pad, Pad + 2);
-
-        // Close button
-        if (_hover == HoverTarget.Close)
-        {
-            using var cp = TrayIconRenderer.RoundedRect(_closeRect, 6f);
-            using var hBr = new SolidBrush(_lightTheme ? Color.FromArgb(234, 234, 234) : Color.FromArgb(52, 52, 52));
-            g.FillPath(hBr, cp);
-        }
-        using (var xPen = new Pen(_hover == HoverTarget.Close ? fg : sub, 1.5f) { StartCap = LineCap.Round, EndCap = LineCap.Round })
-        {
-            float cx = _closeRect.X + _closeRect.Width / 2f;
-            float cy = _closeRect.Y + _closeRect.Height / 2f;
-            g.DrawLine(xPen, cx - 5, cy - 5, cx + 5, cy + 5);
-            g.DrawLine(xPen, cx + 5, cy - 5, cx - 5, cy + 5);
-        }
-
-        // Device cards
-        float y = Pad + 32 + 12;
         if (_devices.Count == 0)
         {
             using var emptyFont = new Font("Segoe UI", 9.5f, FontStyle.Regular, GraphicsUnit.Point);
             using var subBr = new SolidBrush(sub);
             using var fmt = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center };
-            g.DrawString("No se detectaron dispositivos inalámbricos.\nConecta tus cascos, mando o altavoz.", emptyFont, subBr, new RectangleF(Pad, y, PanelWidth - 2 * Pad, 68), fmt);
-            y += 68;
-        }
-        else
-        {
-            foreach (var dev in _devices)
-            {
-                DrawDeviceCard(g, new RectangleF(Pad, y, PanelWidth - 2 * Pad, CardHeight), dev, cardBg, cardBorder, fg, sub, accent, track);
-                y += CardHeight + CardGap;
-            }
-            y -= CardGap;
+            g.DrawString("Sin dispositivos inalámbricos activos", emptyFont, subBr, new RectangleF(PadX, 0, Width - PadX * 2, Height), fmt);
+            return;
         }
 
-        // Autostart row
-        float autoY = y + 14;
-        using (var lblFont = new Font("Segoe UI", 9.5f, FontStyle.Regular, GraphicsUnit.Point))
-        using (var stateFont = new Font("Segoe UI", 9f, FontStyle.Regular, GraphicsUnit.Point))
-        using (var fgBr = new SolidBrush(fg))
-        using (var subBr = new SolidBrush(sub))
-        {
-            g.DrawString("Iniciar con Windows", lblFont, fgBr, Pad + 2, autoY + 4);
-            string stText = _autostart ? "Activado" : "Desactivado";
-            var stSize = g.MeasureString(stText, stateFont);
-            g.DrawString(stText, stateFont, subBr, _toggleRect.X - stSize.Width - 8, autoY + 5);
-        }
-        DrawToggle(g, _toggleRect, _autostart, accent);
+        float y = PadY;
+        using var divPen = new Pen(divider, 1f);
 
-        // Refresh button
-        using (var refPath = TrayIconRenderer.RoundedRect(_refreshRect, 6f))
+        for (int i = 0; i < _devices.Count; i++)
         {
-            Color rBg = _refreshing ? sub : (_hover == HoverTarget.Refresh ? accentBtnHover : accentBtn);
-            using var rBr = new SolidBrush(rBg);
-            g.FillPath(rBr, refPath);
-        }
-        using (var btnFont = new Font("Segoe UI Semibold", 9.5f, FontStyle.Regular, GraphicsUnit.Point))
-        using (var fmt = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center })
-        {
-            string label = _refreshing ? "↻  Actualizando..." : "↻  Actualizar ahora";
-            g.DrawString(label, btnFont, Brushes.White, _refreshRect, fmt);
-        }
+            var dev = _devices[i];
+            int rowH = GetRowHeight(dev);
+            DrawDeviceRow(g, new RectangleF(0, y, Width, rowH), dev, fg, sub, dev.IsActive ? iconActive : iconMuted, track);
+            y += rowH;
 
-        // Quit button
-        using (var qPath = TrayIconRenderer.RoundedRect(_quitRect, 6f))
-        {
-            Color qBg = _lightTheme
-                ? (_hover == HoverTarget.Quit ? Color.FromArgb(242, 242, 242) : Color.White)
-                : (_hover == HoverTarget.Quit ? Color.FromArgb(56, 56, 56) : Color.FromArgb(45, 45, 45));
-            Color qBorder = _lightTheme ? Color.FromArgb(214, 214, 214) : Color.FromArgb(72, 72, 72);
-            using var qBr = new SolidBrush(qBg);
-            using var qPen = new Pen(qBorder, 1f);
-            g.FillPath(qBr, qPath);
-            g.DrawPath(qPen, qPath);
-        }
-        using (var btnFont = new Font("Segoe UI", 9.5f, FontStyle.Regular, GraphicsUnit.Point))
-        using (var fgBr = new SolidBrush(fg))
-        using (var fmt = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center })
-        {
-            g.DrawString("⏻  Salir", btnFont, fgBr, _quitRect, fmt);
+            if (i < _devices.Count - 1)
+                g.DrawLine(divPen, PadX, y, Width - PadX, y);
         }
     }
 
-    private void DrawDeviceCard(
+    private Color GetLevelColor(BatteryDevice dev)
+    {
+        if (!dev.IsActive || !dev.Level.HasValue)
+            return _lightTheme ? Color.FromArgb(145, 150, 160) : Color.FromArgb(110, 115, 126);
+        if (dev.IsCharging)
+            return _lightTheme ? Color.FromArgb(2, 132, 199) : Color.FromArgb(56, 189, 248);
+        if (dev.Level.Value < 20)
+            return _lightTheme ? Color.FromArgb(220, 38, 38) : Color.FromArgb(248, 113, 113);
+        if (dev.Level.Value < 50)
+            return _lightTheme ? Color.FromArgb(202, 138, 4) : Color.FromArgb(250, 204, 21);
+        return _lightTheme ? Color.FromArgb(22, 163, 74) : Color.FromArgb(74, 222, 128);
+    }
+
+    private void DrawDeviceRow(
         Graphics g,
-        RectangleF card,
+        RectangleF row,
         BatteryDevice dev,
-        Color cardBg,
-        Color cardBorder,
         Color fg,
         Color sub,
-        Color accent,
+        Color iconColor,
         Color track)
     {
-        using var cp = TrayIconRenderer.RoundedRect(card, 10f);
-        using (var br = new SolidBrush(cardBg))
-            g.FillPath(br, cp);
-        using (var pen = new Pen(cardBorder, 1f))
-            g.DrawPath(pen, cp);
+        string? statusText = GetRowStatusText(dev);
+        Color accent = GetLevelColor(dev);
 
-        // Left vector icon
-        Color iconColor = dev.IsActive ? accent : Color.FromArgb(130, 130, 130);
-        DrawCardIcon(g, new RectangleF(card.X + 14, card.Y + 13, 24, 24), dev.Kind, iconColor);
+        // Left icon (vertically centered)
+        float iconSize = 22f;
+        float iconY = row.Y + (row.Height - iconSize) / 2f;
+        DrawDeviceIcon(g, new RectangleF(PadX, iconY, iconSize, iconSize), dev.Kind, iconColor);
 
-        // Right percentage
-        Color pctColor = dev.IsActive && dev.Level <= 15
-            ? (_lightTheme ? Color.FromArgb(196, 43, 28) : Color.FromArgb(255, 107, 107))
-            : dev.IsCharging
-                ? (_lightTheme ? Color.FromArgb(16, 124, 16) : Color.FromArgb(108, 203, 95))
-                : dev.IsActive ? fg : sub;
+        // Right percentage or dash (vertically centered)
+        float rightColX = Width - PadX;
+        float pctColWidth = 68f;
+        if (dev.IsActive && dev.Level is int level)
+        {
+            string pctText = dev.IsCharging ? $"⚡{level}%" : $"{level}%";
+            using var pctFont = new Font("Segoe UI Semibold", 14.5f, FontStyle.Regular, GraphicsUnit.Point);
+            using var pctBr = new SolidBrush(accent);
+            using var pctFmt = new StringFormat { Alignment = StringAlignment.Far, LineAlignment = StringAlignment.Center };
+            g.DrawString(pctText, pctFont, pctBr, new RectangleF(rightColX - pctColWidth - 8, row.Y, pctColWidth + 8, row.Height), pctFmt);
+        }
+        else
+        {
+            float cy = row.Y + row.Height / 2f;
+            using var dashPen = new Pen(accent, 2f) { StartCap = LineCap.Round, EndCap = LineCap.Round };
+            g.DrawLine(dashPen, rightColX - 20f, cy, rightColX - 2f, cy);
+        }
 
-        string pctText = dev.IsCharging ? $"⚡ {dev.LevelText}" : dev.LevelText;
-        using var pctFont = new Font("Segoe UI Semibold", 12f, FontStyle.Regular, GraphicsUnit.Point);
-        var pctSize = g.MeasureString(pctText, pctFont);
-        using (var pctBr = new SolidBrush(pctColor))
-            g.DrawString(pctText, pctFont, pctBr, card.Right - pctSize.Width - 14, card.Y + 11);
+        // Center column: name + pill bar (+ optional status text)
+        float textX = PadX + iconSize + 14f;
+        float barW = Width - textX - pctColWidth - PadX - 8f;
+        float blockH = statusText is null ? 32f : 48f;
+        float topY = row.Y + (row.Height - blockH) / 2f;
 
-        // Name & subtitle
-        float textX = card.X + 48;
-        float maxTextW = Math.Max(60, card.Right - pctSize.Width - 20 - textX);
-        using var nameFont = new Font("Segoe UI Semibold", 9.8f, FontStyle.Regular, GraphicsUnit.Point);
-        using var subFont = new Font("Segoe UI", 8.5f, FontStyle.Regular, GraphicsUnit.Point);
-        using var trimFmt = new StringFormat { Trimming = StringTrimming.EllipsisCharacter, FormatFlags = StringFormatFlags.NoWrap };
+        using (var nameFont = new Font("Segoe UI Semibold", 10.5f, FontStyle.Regular, GraphicsUnit.Point))
         using (var fgBr = new SolidBrush(fg))
-            g.DrawString(dev.Name, nameFont, fgBr, new RectangleF(textX, card.Y + 10, maxTextW, 20), trimFmt);
-        using (var subBr = new SolidBrush(sub))
-            g.DrawString(dev.Subtitle, subFont, subBr, new RectangleF(textX, card.Y + 30, maxTextW + 40, 18), trimFmt);
+        using (var trimFmt = new StringFormat { Trimming = StringTrimming.EllipsisCharacter, FormatFlags = StringFormatFlags.NoWrap })
+            g.DrawString(dev.Name, nameFont, fgBr, new RectangleF(textX, topY, barW, 20f), trimFmt);
 
         // Progress bar
-        var barRect = new RectangleF(card.X + 14, card.Bottom - 16, card.Width - 28, 6f);
-        using var barPath = TrayIconRenderer.RoundedRect(barRect, 3f);
+        var barRect = new RectangleF(textX, topY + 25f, barW, 6f);
+        using (var barPath = TrayIconRenderer.RoundedRect(barRect, 3f))
         using (var trBr = new SolidBrush(track))
             g.FillPath(trBr, barPath);
 
         if (dev.IsActive && dev.Level is int lv && lv > 0)
         {
-            Color fill = dev.IsCharging ? Color.FromArgb(16, 124, 16)
-                       : lv <= 15 ? Color.FromArgb(196, 43, 28)
-                       : lv <= 30 ? Color.FromArgb(200, 125, 0)
-                       : accent;
             float fw = Math.Max(6f, barRect.Width * (lv / 100f));
             using var flPath = TrayIconRenderer.RoundedRect(new RectangleF(barRect.X, barRect.Y, fw, barRect.Height), 3f);
-            using var flBr = new SolidBrush(fill);
+            using var flBr = new SolidBrush(accent);
             g.FillPath(flBr, flPath);
+        }
+
+        // Optional status line (Off / Charging / Full)
+        if (statusText is not null)
+        {
+            using var subFont = new Font("Segoe UI", 8.5f, FontStyle.Regular, GraphicsUnit.Point);
+            using var subBr = new SolidBrush(dev.IsCharging ? accent : sub);
+            using var trimFmt = new StringFormat { Trimming = StringTrimming.EllipsisCharacter, FormatFlags = StringFormatFlags.NoWrap };
+            g.DrawString(statusText, subFont, subBr, new RectangleF(textX, topY + 34f, barW, 16f), trimFmt);
         }
     }
 
-    private static void DrawCardIcon(Graphics g, RectangleF r, DeviceKind kind, Color color)
+    private static void DrawDeviceIcon(Graphics g, RectangleF r, DeviceKind kind, Color color)
     {
-        using var pen = new Pen(color, 1.8f) { StartCap = LineCap.Round, EndCap = LineCap.Round, LineJoin = LineJoin.Round };
+        using var pen = new Pen(color, 1.6f) { StartCap = LineCap.Round, EndCap = LineCap.Round, LineJoin = LineJoin.Round };
         using var br = new SolidBrush(color);
 
         float x = r.X, y = r.Y;
         switch (kind)
         {
             case DeviceKind.Headset:
-                g.DrawArc(pen, x + 3, y + 2, 18, 18, 180, 180);
-                using (var l = TrayIconRenderer.RoundedRect(new RectangleF(x + 2, y + 11, 4.5f, 9.5f), 2f))
+                g.DrawArc(pen, x + 2.5f, y + 2.35f, 17, 17, 180, 180);
+                using (var l = TrayIconRenderer.RoundedRect(new RectangleF(x + 1.5f, y + 10.85f, 4.2f, 8.8f), 1.8f))
                     g.DrawPath(pen, l);
-                using (var rt = TrayIconRenderer.RoundedRect(new RectangleF(x + 17.5f, y + 11, 4.5f, 9.5f), 2f))
+                using (var rt = TrayIconRenderer.RoundedRect(new RectangleF(x + 16.3f, y + 10.85f, 4.2f, 8.8f), 1.8f))
                     g.DrawPath(pen, rt);
                 break;
 
             case DeviceKind.Earbuds:
-                g.DrawEllipse(pen, x + 3.5f, y + 3.5f, 6, 6);
-                using (var ls = TrayIconRenderer.RoundedRect(new RectangleF(x + 6f, y + 9.5f, 2.5f, 10f), 1.2f))
+                g.DrawEllipse(pen, x + 3f, y + 3f, 5.5f, 5.5f);
+                using (var ls = TrayIconRenderer.RoundedRect(new RectangleF(x + 5.2f, y + 8.5f, 2.3f, 9.5f), 1.1f))
                     g.DrawPath(pen, ls);
-                g.DrawEllipse(pen, x + 14.5f, y + 3.5f, 6, 6);
-                using (var rs = TrayIconRenderer.RoundedRect(new RectangleF(x + 15.5f, y + 9.5f, 2.5f, 10f), 1.2f))
+                g.DrawEllipse(pen, x + 13.5f, y + 3f, 5.5f, 5.5f);
+                using (var rs = TrayIconRenderer.RoundedRect(new RectangleF(x + 14.5f, y + 8.5f, 2.3f, 9.5f), 1.1f))
                     g.DrawPath(pen, rs);
                 break;
 
@@ -418,64 +305,46 @@ public sealed class FlyoutForm : Form
                 using (var cone = new GraphicsPath())
                 {
                     cone.AddPolygon([
-                        new PointF(x + 2.5f, y + 9), new PointF(x + 6.5f, y + 9),
-                        new PointF(x + 12, y + 4.5f), new PointF(x + 12, y + 19.5f),
-                        new PointF(x + 6.5f, y + 15), new PointF(x + 2.5f, y + 15),
+                        new PointF(x + 2f, y + 8.5f), new PointF(x + 6f, y + 8.5f),
+                        new PointF(x + 11f, y + 4f), new PointF(x + 11f, y + 18f),
+                        new PointF(x + 6f, y + 13.5f), new PointF(x + 2f, y + 13.5f),
                     ]);
                     g.DrawPath(pen, cone);
                 }
-                g.DrawArc(pen, x + 11.5f, y + 7.5f, 6, 9, -50, 100);
-                g.DrawArc(pen, x + 13.5f, y + 4.5f, 8, 15, -50, 100);
+                g.DrawArc(pen, x + 10.5f, y + 7f, 5.5f, 8f, -50, 100);
+                g.DrawArc(pen, x + 12.5f, y + 4f, 7.5f, 14f, -50, 100);
                 break;
 
             case DeviceKind.Gamepad:
                 using (var gp = new GraphicsPath())
                 {
-                    gp.AddLine(x + 5.5f, y + 7, x + 18.5f, y + 7);
-                    gp.AddBezier(x + 18.5f, y + 7, x + 21.5f, y + 7, x + 23f, y + 11.5f, x + 22.5f, y + 16.5f);
-                    gp.AddBezier(x + 22.5f, y + 16.5f, x + 22.2f, y + 19f, x + 19.5f, y + 19.5f, x + 17.5f, y + 17f);
-                    gp.AddLine(x + 17.5f, y + 17f, x + 16f, y + 15.2f);
-                    gp.AddLine(x + 16f, y + 15.2f, x + 8f, y + 15.2f);
-                    gp.AddLine(x + 8f, y + 15.2f, x + 6.5f, y + 17f);
-                    gp.AddBezier(x + 6.5f, y + 17f, x + 4.5f, y + 19.5f, x + 1.8f, y + 19f, x + 1.5f, y + 16.5f);
-                    gp.AddBezier(x + 1.5f, y + 16.5f, x + 1f, y + 11.5f, x + 2.5f, y + 7, x + 5.5f, y + 7);
+                    gp.AddLine(x + 5f, y + 6.5f, x + 17f, y + 6.5f);
+                    gp.AddBezier(x + 17f, y + 6.5f, x + 20f, y + 6.5f, x + 21.2f, y + 10.8f, x + 20.8f, y + 15.2f);
+                    gp.AddBezier(x + 20.8f, y + 15.2f, x + 20.5f, y + 17.6f, x + 18f, y + 18f, x + 16.2f, y + 15.8f);
+                    gp.AddLine(x + 16.2f, y + 15.8f, x + 14.8f, y + 14f);
+                    gp.AddLine(x + 14.8f, y + 14f, x + 7.2f, y + 14f);
+                    gp.AddLine(x + 7.2f, y + 14f, x + 5.8f, y + 15.8f);
+                    gp.AddBezier(x + 5.8f, y + 15.8f, x + 4f, y + 18f, x + 1.5f, y + 17.6f, x + 1.2f, y + 15.2f);
+                    gp.AddBezier(x + 1.2f, y + 15.2f, x + 0.8f, y + 10.8f, x + 2f, y + 6.5f, x + 5f, y + 6.5f);
                     g.DrawPath(pen, gp);
                 }
-                g.DrawLine(pen, x + 6.2f, y + 11, x + 9.4f, y + 11);
-                g.DrawLine(pen, x + 7.8f, y + 9.4f, x + 7.8f, y + 12.6f);
-                g.FillEllipse(br, x + 15.4f, y + 9.1f, 2.2f, 2.2f);
-                g.FillEllipse(br, x + 17.2f, y + 10.9f, 2.2f, 2.2f);
+                g.DrawLine(pen, x + 5.6f, y + 10.2f, x + 8.6f, y + 10.2f);
+                g.DrawLine(pen, x + 7.1f, y + 8.7f, x + 7.1f, y + 11.7f);
+                g.FillEllipse(br, x + 14.2f, y + 8.4f, 2f, 2f);
+                g.FillEllipse(br, x + 15.8f, y + 10.1f, 2f, 2f);
+                break;
+
+            case DeviceKind.Mouse:
+                using (var mp = TrayIconRenderer.RoundedRect(new RectangleF(x + 4.8f, y + 2f, 12.4f, 18f), 6.2f))
+                    g.DrawPath(pen, mp);
+                g.DrawLine(pen, x + 11f, y + 5.4f, x + 11f, y + 9.2f);
                 break;
 
             default:
-                using (var bp = TrayIconRenderer.RoundedRect(new RectangleF(x + 2.5f, y + 7, 16.5f, 10), 2.5f))
+                using (var bp = TrayIconRenderer.RoundedRect(new RectangleF(x + 2f, y + 6.5f, 15.5f, 9f), 2.2f))
                     g.DrawPath(pen, bp);
-                g.FillRectangle(br, x + 20, y + 9.8f, 2.2f, 4.4f);
+                g.FillRectangle(br, x + 18.5f, y + 9f, 2f, 4f);
                 break;
-        }
-    }
-
-    private void DrawToggle(Graphics g, RectangleF r, bool on, Color accent)
-    {
-        float rad = r.Height / 2f;
-        using var path = TrayIconRenderer.RoundedRect(r, rad);
-        if (on)
-        {
-            using var br = new SolidBrush(accent);
-            g.FillPath(br, path);
-            using var knobBr = new SolidBrush(_lightTheme ? Color.White : Color.Black);
-            float d = r.Height - 8f;
-            g.FillEllipse(knobBr, r.Right - d - 4f, r.Y + 4f, d, d);
-        }
-        else
-        {
-            using var bgBr = new SolidBrush(_lightTheme ? Color.FromArgb(243, 243, 243) : Color.FromArgb(45, 45, 45));
-            using var pen = new Pen(_lightTheme ? Color.FromArgb(138, 138, 138) : Color.FromArgb(154, 154, 154), 1.2f);
-            g.FillPath(bgBr, path);
-            g.DrawPath(pen, path);
-            using var knobBr = new SolidBrush(_lightTheme ? Color.FromArgb(95, 95, 95) : Color.FromArgb(208, 208, 208));
-            float d = r.Height - 8f;
-            g.FillEllipse(knobBr, r.X + 4f, r.Y + 4f, d, d);
         }
     }
 

@@ -157,9 +157,6 @@ internal sealed class TrayAppContext : ApplicationContext
 
         _flyout = new FlyoutForm();
         _ = _flyout.Handle; // Ensure HWND exists to receive WM_DEVICECHANGE
-        _flyout.RefreshRequested += () => _ = PollAsync();
-        _flyout.AutostartToggled += OnAutostartChanged;
-        _flyout.QuitRequested += ExitThread;
 
         _deviceDebounce = new System.Windows.Forms.Timer { Interval = 1500 };
         _deviceDebounce.Tick += (_, _) =>
@@ -204,7 +201,6 @@ internal sealed class TrayAppContext : ApplicationContext
         bool autoOn = Program.IsAutostartEnabled();
         _autostartItem = new ToolStripMenuItem("Iniciar con Windows") { CheckOnClick = true, Checked = autoOn };
         _autostartItem.Click += (_, _) => OnAutostartChanged(_autostartItem.Checked);
-        _flyout.SetAutostartState(autoOn);
         menu.Items.Add(_autostartItem);
 
         menu.Items.Add(new ToolStripSeparator());
@@ -259,14 +255,12 @@ internal sealed class TrayAppContext : ApplicationContext
     {
         Program.SetAutostart(enabled);
         _autostartItem.Checked = enabled;
-        _flyout.SetAutostartState(enabled);
     }
 
     private async Task PollAsync()
     {
         if (_polling) return;
         _polling = true;
-        _flyout.SetRefreshing(true);
 
         try
         {
@@ -306,7 +300,6 @@ internal sealed class TrayAppContext : ApplicationContext
         finally
         {
             _polling = false;
-            _flyout.SetRefreshing(false);
         }
     }
 

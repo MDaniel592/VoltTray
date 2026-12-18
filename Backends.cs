@@ -14,35 +14,13 @@ public static partial class BatteryBackends
 {
     private const ushort CorsairVid = 0x1B1C;
     private const ushort CorsairUsagePage = 0xFF42;
-
-    private static readonly Dictionary<ushort, string> CorsairWirelessPids = new()
-    {
-        [0x0A3E] = "Corsair Virtuoso SE Wireless",
-        [0x0A3F] = "Corsair Virtuoso RGB Wireless",
-        [0x0A42] = "Corsair Virtuoso RGB Wireless",
-        [0x0A46] = "Corsair Virtuoso White Wireless",
-        [0x0A4A] = "Corsair Virtuoso SE v2 Wireless",
-        [0x0A55] = "Corsair Virtuoso XT Wireless",
-        [0x0A63] = "Corsair Virtuoso High-Fidelity",
-        [0x0A64] = "Corsair Virtuoso Pearl Wireless",
-        [0x0A6B] = "Corsair HS80 RGB Wireless",
-        [0x0A97] = "Corsair HS80 MAX Wireless",
-        [0x2A08] = "Corsair Void Wireless v2",
-    };
-
-    private static readonly Dictionary<ushort, string> CorsairWiredPids = new()
-    {
-        [0x0A3D] = "Corsair Virtuoso SE",
-        [0x0A41] = "Corsair Virtuoso RGB",
-        [0x0A45] = "Corsair Virtuoso White",
-        [0x0A49] = "Corsair Virtuoso SE v2",
-        [0x0A54] = "Corsair Virtuoso XT",
-        [0x0A62] = "Corsair Virtuoso Pearl",
-    };
+    private const ushort RazerVid = 0x1532;
+    private const int RazerReportLen = 91;
 
     public static async Task<List<BatteryDevice>> PollAllAsync()
     {
-        var headsets = await Task.Run(ReadCorsairHeadsets);
+        var corsairDevices = await Task.Run(ReadCorsairHid);
+        var razerDevices = await Task.Run(ReadRazerHid);
         var btMap = await Task.Run(ReadWindowsBluetoothBatteries);
         var gattMap = await ReadBleGattAsync();
 
@@ -56,8 +34,9 @@ public static partial class BatteryBackends
         bool hasActiveBtGamepad = btDevices.Any(d => d.Kind == DeviceKind.Gamepad && d.IsActive);
         var xinputDevices = ReadXInputControllers(hasActiveBtGamepad);
 
-        var all = new List<BatteryDevice>(headsets.Count + btDevices.Count + xinputDevices.Count);
-        all.AddRange(headsets);
+        var all = new List<BatteryDevice>(corsairDevices.Count + razerDevices.Count + btDevices.Count + xinputDevices.Count);
+        all.AddRange(corsairDevices);
+        all.AddRange(razerDevices);
         all.AddRange(btDevices);
         all.AddRange(xinputDevices);
 
@@ -73,18 +52,19 @@ public static partial class BatteryBackends
         return all;
     }
 
-    // ==================== 1. Corsair Bragi HID ====================
+    // ==================== 1. Corsair Bragi HID (Universal) ====================
 
-    private static List<BatteryDevice> ReadCorsairHeadsets()
+    private static List<BatteryDevice> ReadCorsairHid()
     {
-        var results = new List<BatteryDevice>();
+        var resultsByName = new Dictionary<string, BatteryDevice>(StringComparer.OrdinalIgnoreCase);
         HidD_GetHidGuid(out Guid hidGuid);
 
         IntPtr devInfo = SetupDiGetClassDevs(ref hidGuid, null, IntPtr.Zero, DIGCF_PRESENT | DIGCF_DEVICEINTERFACE);
         if (devInfo == IntPtr.Zero || devInfo == new IntPtr(-1))
-            return results;
+            return [];
 
         var candidatesByPid = new Dictionary<ushort, List<(string Path, ushort Usage, string Product)>>();
+        var inferredKindByPid = new Dictionary<ushort, DeviceKind>();
         try
         {
             var ifaceData = new SP_DEVICE_INTERFACE_DATA { cbSize = Marshal.SizeOf<SP_DEVICE_INTERFACE_DATA>() };
@@ -124,12 +104,18 @@ public static partial class BatteryBackends
                     {
                         if (HidP_GetCaps(preparsed, out HIDP_CAPS caps) != HIDP_STATUS_SUCCESS)
                             continue;
+
+                        // Infer device kind from any HID collection on this PID
+                        var hidKind = InferKindFromHidUsage(caps.UsagePage, caps.Usage);
+                        if (hidKind != DeviceKind.Other && !inferredKindByPid.ContainsKey(attrs.ProductID))
+                            inferredKindByPid[attrs.ProductID] = hidKind;
+
                         if (caps.UsagePage != CorsairUsagePage)
                             continue;
 
                         var prodBuf = new byte[256];
                         string prod = HidD_GetProductString(handle, prodBuf, (uint)prodBuf.Length)
-                            ? Encoding.Unicode.GetString(prodBuf).TrimEnd('\0')
+                            ? Encoding.Unicode.GetString(prodBuf).TrimEnd('\0').Trim()
                             : string.Empty;
 
                         if (!candidatesByPid.TryGetValue(attrs.ProductID, out var list))
@@ -157,22 +143,18 @@ public static partial class BatteryBackends
 
         foreach (var (pid, list) in candidatesByPid)
         {
-            bool isWired = CorsairWiredPids.ContainsKey(pid);
-            bool isWireless = CorsairWirelessPids.ContainsKey(pid);
-            if (!isWired && !isWireless)
-            {
-                string pLower = list[0].Product.ToLowerInvariant();
-                if (!pLower.Contains("headset") && !pLower.Contains("virtuoso") && !pLower.Contains("hs80"))
-                    continue;
-                isWireless = true;
-            }
-
             list.Sort((a, b) => (a.Usage == 1 ? 0 : 1).CompareTo(b.Usage == 1 ? 0 : 1));
-            string name = CorsairWiredPids.GetValueOrDefault(pid)
-                ?? CorsairWirelessPids.GetValueOrDefault(pid)
-                ?? (string.IsNullOrWhiteSpace(list[0].Product) ? $"Corsair Headset ({pid:X4})" : list[0].Product);
-            string conn = isWired ? "Cable USB" : "Receptor USB";
-            byte target = isWired ? (byte)0x08 : (byte)0x09;
+            string rawProd = list[0].Product;
+            string name = CleanHidProductName(rawProd, $"Corsair ({pid:X4})");
+
+            var kind = BatteryDevice.ClassifyKind(name);
+            if (kind == DeviceKind.Other && inferredKindByPid.TryGetValue(pid, out var inferred))
+                kind = inferred;
+
+            bool likelyWireless = rawProd.Contains("wireless", StringComparison.OrdinalIgnoreCase)
+                || rawProd.Contains("dongle", StringComparison.OrdinalIgnoreCase)
+                || rawProd.Contains("receiver", StringComparison.OrdinalIgnoreCase);
+            byte[] targets = likelyWireless ? [0x09, 0x08] : [0x08, 0x09];
 
             BatteryDevice? found = null;
             foreach (var item in list)
@@ -187,33 +169,43 @@ public static partial class BatteryBackends
                     IntPtr.Zero);
                 if (rwHandle.IsInvalid) continue;
 
-                var (rawBat, responded) = BragiGetProp(rwHandle, target, 0x0F);
-                if (!responded) continue;
-
-                if (rawBat is null || rawBat > 1000)
+                foreach (byte target in targets)
                 {
-                    found = new BatteryDevice($"corsair_{pid:x4}", name, DeviceKind.Headset, DeviceStatus.Off, null, conn);
+                    var (rawBat, responded) = BragiGetProp(rwHandle, target, 0x0F);
+                    if (!responded) continue;
+
+                    string conn = target == 0x09 ? "Receptor USB" : "Cable USB";
+                    if (rawBat is null || rawBat > 1000)
+                    {
+                        found ??= new BatteryDevice($"corsair_{pid:x4}", name, kind, DeviceStatus.Off, null, conn);
+                        continue;
+                    }
+
+                    int pct = Math.Clamp((int)((rawBat.Value + 5) / 10), 0, 100);
+                    var (rawChg, _) = BragiGetProp(rwHandle, target, 0x10);
+                    var status = rawChg switch
+                    {
+                        1 => DeviceStatus.Charging,
+                        3 => DeviceStatus.Full,
+                        _ => DeviceStatus.Connected,
+                    };
+
+                    found = new BatteryDevice($"corsair_{pid:x4}", name, kind, status, pct, conn);
                     break;
                 }
 
-                int pct = Math.Clamp((int)((rawBat.Value + 5) / 10), 0, 100);
-                var (rawChg, _) = BragiGetProp(rwHandle, target, 0x10);
-                var status = rawChg switch
-                {
-                    1 => DeviceStatus.Charging,
-                    3 => DeviceStatus.Full,
-                    _ => DeviceStatus.Connected,
-                };
-
-                found = new BatteryDevice($"corsair_{pid:x4}", name, DeviceKind.Headset, status, pct, conn);
-                break;
+                if (found?.IsActive == true)
+                    break;
             }
 
-            found ??= new BatteryDevice($"corsair_{pid:x4}", name, DeviceKind.Headset, DeviceStatus.Off, null, conn);
-            results.Add(found);
+            if (found is not null)
+            {
+                if (!resultsByName.TryGetValue(found.Name, out var existing) || (found.IsActive && !existing.IsActive))
+                    resultsByName[found.Name] = found;
+            }
         }
 
-        return results;
+        return resultsByName.Values.ToList();
     }
 
     private static (uint? Value, bool Responded) BragiGetProp(SafeFileHandle handle, byte target, byte prop)
@@ -282,6 +274,226 @@ public static partial class BatteryBackends
             return GetOverlappedResult(handle, ref ov, out read, false) ? (int)read : 0;
         }
         return (int)read;
+    }
+
+    // ==================== 1b. Razer HID (Universal) ====================
+
+    private static List<BatteryDevice> ReadRazerHid()
+    {
+        var resultsByName = new Dictionary<string, BatteryDevice>(StringComparer.OrdinalIgnoreCase);
+        HidD_GetHidGuid(out Guid hidGuid);
+
+        IntPtr devInfo = SetupDiGetClassDevs(ref hidGuid, null, IntPtr.Zero, DIGCF_PRESENT | DIGCF_DEVICEINTERFACE);
+        if (devInfo == IntPtr.Zero || devInfo == new IntPtr(-1))
+            return [];
+
+        var candidatesByPid = new Dictionary<ushort, List<(string Path, ushort UsagePage, ushort Usage, string Product)>>();
+        try
+        {
+            var ifaceData = new SP_DEVICE_INTERFACE_DATA { cbSize = Marshal.SizeOf<SP_DEVICE_INTERFACE_DATA>() };
+            for (uint idx = 0; SetupDiEnumDeviceInterfaces(devInfo, IntPtr.Zero, ref hidGuid, idx, ref ifaceData); idx++)
+            {
+                SetupDiGetDeviceInterfaceDetail(devInfo, ref ifaceData, IntPtr.Zero, 0, out uint reqSize, IntPtr.Zero);
+                if (reqSize == 0) continue;
+
+                IntPtr detailBuf = Marshal.AllocHGlobal((int)reqSize);
+                try
+                {
+                    Marshal.WriteInt32(detailBuf, IntPtr.Size == 8 ? 8 : 6);
+                    if (!SetupDiGetDeviceInterfaceDetail(devInfo, ref ifaceData, detailBuf, reqSize, out _, IntPtr.Zero))
+                        continue;
+
+                    string path = Marshal.PtrToStringUni(IntPtr.Add(detailBuf, 4)) ?? string.Empty;
+                    if (string.IsNullOrEmpty(path)) continue;
+
+                    using var handle = CreateFile(
+                        path,
+                        0,
+                        FILE_SHARE_READ | FILE_SHARE_WRITE,
+                        IntPtr.Zero,
+                        OPEN_EXISTING,
+                        0,
+                        IntPtr.Zero);
+                    if (handle.IsInvalid) continue;
+
+                    var attrs = new HIDD_ATTRIBUTES { Size = Marshal.SizeOf<HIDD_ATTRIBUTES>() };
+                    if (!HidD_GetAttributes(handle, ref attrs) || attrs.VendorID != RazerVid)
+                        continue;
+
+                    if (!HidD_GetPreparsedData(handle, out IntPtr preparsed))
+                        continue;
+
+                    try
+                    {
+                        if (HidP_GetCaps(preparsed, out HIDP_CAPS caps) != HIDP_STATUS_SUCCESS)
+                            continue;
+                        if (caps.FeatureReportByteLength != RazerReportLen)
+                            continue;
+
+                        var prodBuf = new byte[256];
+                        string prod = HidD_GetProductString(handle, prodBuf, (uint)prodBuf.Length)
+                            ? Encoding.Unicode.GetString(prodBuf).TrimEnd('\0').Trim()
+                            : string.Empty;
+
+                        if (!candidatesByPid.TryGetValue(attrs.ProductID, out var list))
+                        {
+                            list = [];
+                            candidatesByPid[attrs.ProductID] = list;
+                        }
+                        list.Add((path, caps.UsagePage, caps.Usage, prod));
+                    }
+                    finally
+                    {
+                        HidD_FreePreparsedData(preparsed);
+                    }
+                }
+                finally
+                {
+                    Marshal.FreeHGlobal(detailBuf);
+                }
+            }
+        }
+        finally
+        {
+            SetupDiDestroyDeviceInfoList(devInfo);
+        }
+
+        byte[] txCandidates = [0x1F, 0x3F];
+        foreach (var (pid, list) in candidatesByPid)
+        {
+            string rawProd = list[0].Product;
+            string name = CleanHidProductName(rawProd, $"Razer ({pid:X4})");
+            var kind = BatteryDevice.ClassifyKind(name);
+            if (kind == DeviceKind.Other)
+                kind = InferKindFromHidUsage(list[0].UsagePage, list[0].Usage);
+
+            bool isWireless = rawProd.Contains("dongle", StringComparison.OrdinalIgnoreCase)
+                || rawProd.Contains("receiver", StringComparison.OrdinalIgnoreCase)
+                || rawProd.Contains("wireless", StringComparison.OrdinalIgnoreCase);
+            string conn = isWireless ? "Receptor USB" : "Cable USB";
+
+            BatteryDevice? found = null;
+            bool notSupported = false;
+
+            foreach (var item in list)
+            {
+                using var handle = CreateFile(
+                    item.Path,
+                    0,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE,
+                    IntPtr.Zero,
+                    OPEN_EXISTING,
+                    0,
+                    IntPtr.Zero);
+                if (handle.IsInvalid) continue;
+
+                foreach (byte tx in txCandidates)
+                {
+                    var batResp = RazerQueryFeature(handle, tx, 0x07, 0x80, 0x02);
+                    if (batResp is null) continue;
+
+                    byte statusByte = batResp[1];
+                    if (statusByte == 0x05)
+                    {
+                        notSupported = true;
+                        break;
+                    }
+                    if (statusByte == 0x04)
+                    {
+                        found ??= new BatteryDevice($"razer_{pid:x4}", name, kind, DeviceStatus.Off, null, conn);
+                        continue;
+                    }
+                    if (statusByte != 0x02 || batResp[7] != 0x07 || batResp[8] != 0x80)
+                        continue;
+
+                    byte rawBat = batResp[10];
+                    var chgResp = RazerQueryFeature(handle, tx, 0x07, 0x84, 0x02);
+                    bool isCharging = chgResp is not null
+                        && chgResp[1] == 0x02
+                        && chgResp[7] == 0x07
+                        && chgResp[8] == 0x84
+                        && chgResp[10] != 0;
+
+                    if (rawBat == 0 && !isCharging)
+                    {
+                        found = new BatteryDevice($"razer_{pid:x4}", name, kind, DeviceStatus.Off, null, conn);
+                    }
+                    else
+                    {
+                        int pct = Math.Clamp((int)Math.Round(rawBat * 100.0 / 255.0), 0, 100);
+                        var status = isCharging
+                            ? (pct >= 100 ? DeviceStatus.Full : DeviceStatus.Charging)
+                            : DeviceStatus.Connected;
+                        found = new BatteryDevice($"razer_{pid:x4}", name, kind, status, pct, conn);
+                    }
+                    break;
+                }
+
+                if (found is not null || notSupported)
+                    break;
+            }
+
+            if (notSupported || found is null) continue;
+
+            if (!resultsByName.TryGetValue(found.Name, out var existing) || (found.IsActive && !existing.IsActive))
+                resultsByName[found.Name] = found;
+        }
+
+        return resultsByName.Values.ToList();
+    }
+
+    private static DeviceKind InferKindFromHidUsage(ushort usagePage, ushort usage)
+    {
+        if (usagePage == 0x0001 && usage == 0x0002) return DeviceKind.Mouse;
+        if (usagePage == 0x0001 && usage is 0x0004 or 0x0005) return DeviceKind.Gamepad;
+        if (usagePage == 0x000B) return DeviceKind.Headset; // Telephony / Headset
+        return DeviceKind.Other;
+    }
+
+    private static string CleanHidProductName(string product, string fallback)
+    {
+        if (string.IsNullOrWhiteSpace(product))
+            return fallback;
+        string cleaned = product
+            .Replace(" Wireless Gaming Headset", string.Empty, StringComparison.OrdinalIgnoreCase)
+            .Replace(" Wireless Dongle", string.Empty, StringComparison.OrdinalIgnoreCase)
+            .Replace(" USB Receiver", string.Empty, StringComparison.OrdinalIgnoreCase)
+            .Replace(" Receiver", string.Empty, StringComparison.OrdinalIgnoreCase)
+            .Replace(" Dongle", string.Empty, StringComparison.OrdinalIgnoreCase)
+            .Trim();
+        return string.IsNullOrEmpty(cleaned) ? product : cleaned;
+    }
+
+    private static byte[]? RazerQueryFeature(SafeFileHandle handle, byte txId, byte cmdClass, byte cmdId, byte dataSize)
+    {
+        var req = new byte[RazerReportLen];
+        req[0] = 0x00;     // Report ID
+        req[1] = 0x00;     // Status (new command)
+        req[2] = txId;     // Transaction ID
+        req[6] = dataSize; // Data size
+        req[7] = cmdClass; // Command class
+        req[8] = cmdId;    // Command ID
+
+        byte crc = 0;
+        for (int i = 3; i <= 88; i++)
+            crc ^= req[i];
+        req[89] = crc;
+
+        if (!HidD_SetFeature(handle, req, (uint)req.Length))
+            return null;
+
+        var resp = new byte[RazerReportLen];
+        for (int attempt = 0; attempt < 3; attempt++)
+        {
+            Thread.Sleep(attempt == 0 ? 45 : 35);
+            Array.Clear(resp);
+            resp[0] = 0x00;
+            if (!HidD_GetFeature(handle, resp, (uint)resp.Length))
+                return null;
+            if (resp[1] != 0x01) // 0x01 = busy, retry
+                return resp;
+        }
+        return resp;
     }
 
     // ==================== 2. Windows PnP Bluetooth Battery (Classic HFP + BLE) ====================
@@ -394,7 +606,7 @@ public static partial class BatteryBackends
 
                     if (ble.ConnectionStatus != BluetoothConnectionStatus.Connected)
                     {
-                        if (kind is DeviceKind.Gamepad or DeviceKind.Headset or DeviceKind.Earbuds or DeviceKind.Speaker)
+                        if (kind is DeviceKind.Gamepad or DeviceKind.Headset or DeviceKind.Earbuds or DeviceKind.Speaker or DeviceKind.Mouse)
                         {
                             results[mac] = new BatteryDevice($"bt_{mac}", name, kind, DeviceStatus.Off, null, "Bluetooth LE");
                         }
@@ -574,6 +786,12 @@ public static partial class BatteryBackends
 
     [DllImport("hid.dll", SetLastError = true)]
     private static extern bool HidD_GetProductString(SafeFileHandle hidDeviceObject, byte[] buffer, uint bufferLength);
+
+    [DllImport("hid.dll", SetLastError = true)]
+    private static extern bool HidD_SetFeature(SafeFileHandle hidDeviceObject, byte[] reportBuffer, uint reportBufferLength);
+
+    [DllImport("hid.dll", SetLastError = true)]
+    private static extern bool HidD_GetFeature(SafeFileHandle hidDeviceObject, [Out] byte[] reportBuffer, uint reportBufferLength);
 
     [DllImport("setupapi.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     private static extern IntPtr SetupDiGetClassDevs(ref Guid classGuid, string? enumerator, IntPtr hwndParent, uint flags);
